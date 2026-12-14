@@ -1,0 +1,71 @@
+name: Native engineering standard
+on:
+  pull_request:
+    paths:
+      - '**.[pP][yY]*'
+      - '**/pyproject.toml'
+      - '**/requirements*.txt'
+      - '**/Pipfile'
+      - '**/uv.lock'
+      - '**/poetry.lock'
+      - '**/*.sh'
+      - '**/*.ps1'
+      - '**/*.yaml'
+      - '**/*.yml'
+      - '!.github/workflows/native-standard.yml'
+      - '**/Dockerfile*'
+      - '**/Makefile'
+  push:
+    branches: ["master"]
+    paths:
+      - '**.[pP][yY]*'
+      - '**/pyproject.toml'
+      - '**/requirements*.txt'
+      - '**/Pipfile'
+      - '**/uv.lock'
+      - '**/poetry.lock'
+      - '**/*.sh'
+      - '**/*.ps1'
+      - '**/*.yaml'
+      - '**/*.yml'
+      - '!.github/workflows/native-standard.yml'
+      - '**/Dockerfile*'
+      - '**/Makefile'
+permissions:
+  contents: read
+jobs:
+  native-standard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check native engineering standard
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          # Platform services/native-standard/check at 98d32cedd
+          check() {
+            local base=$1 head=$2 paths lines
+            paths=$(git diff --no-ext-diff --no-textconv --no-renames --name-only --diff-filter=A "$base" "$head" -- \
+              ':(icase)*.py' ':(icase)*.pyw' ':(icase)*.pyx' ':(icase)*.pyi' ':(icase)*.pyz' \
+              ':(icase)requirements*.txt' ':(icase)**/requirements*.txt' ':(icase)**/Pipfile' \
+              ':(icase)**/pyproject.toml' ':(icase)**/uv.lock' ':(icase)**/poetry.lock')
+            lines=$(git diff --no-ext-diff --no-textconv -U0 "$base" "$head" -- \
+              '*.sh' '*.ps1' '*.yml' '*.yaml' 'Dockerfile*' '**/Dockerfile*' 'Makefile' '**/Makefile' \
+              'requirements*.txt' '**/requirements*.txt' 'pyproject.toml' '**/pyproject.toml' 'Pipfile' '**/Pipfile' |
+              awk '/^\+\+\+ b\// {file=substr($0,7);next}
+                /^\+[^+]/ && (tolower($0) ~ /(^\+|[^a-zA-Z0-9_])(python[0-9.]*|pip[0-9.]*|setup-python)([^a-zA-Z0-9_]|$)/ ||
+                 (file ~ /(^|\/)(requirements[^\/]*\.txt|pyproject\.toml|Pipfile)$/ && $0 !~ /^\+[[:space:]]*(#|$)/)) {seen[file]=1}
+                END {for (f in seen) print f}')
+            if [[ -n "$paths$lines" ]]; then
+              printf 'NATIVE_REVIEW_REQUIRED %s..%s\n%s\n%s\nUse Rust or platform-native code. See Platform AGENT-OPERABLE-RULE.md for exception review.\n' "$base" "$head" "$paths" "$lines" >&2
+              exit 1
+            fi
+          }
+          if [[ "$BASE" =~ ^0+$ ]]; then BASE=$(git hash-object -t tree -w --stdin </dev/null); fi
+          check "$BASE" HEAD
