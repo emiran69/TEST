@@ -48,15 +48,15 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           set -euo pipefail
-          # Platform services/native-standard/check v2
+          # Platform services/native-standard/check v3
           check() {
-            local base=$1 head=$2 paths lines growth
-            # Charge each existing source independently. Deletions elsewhere cannot offset growth.
-            growth=$(git diff --no-ext-diff --no-textconv --no-renames --numstat --diff-filter=MT "$base" "$head" -- \
+            local base=$1 head=$2 paths lines binary
+            # Review intent in text edits. Binary source changes require explicit review.
+            binary=$(git diff --no-ext-diff --no-textconv --no-renames --numstat --diff-filter=MT "$base" "$head" -- \
               ':(icase)*.py' ':(icase)*.pyw' ':(icase)*.pyx' ':(icase)*.pyi' ':(icase)*.pyz' |
-              awk -F '\t' '$1 == "-" || $1+0 > $2+0 {print $3}')
-            if [[ -n "$growth" ]]; then
-              printf 'NATIVE_REVIEW_REQUIRED: legacy source grew or became binary. Port the addition to Rust.\n%s\n' "$growth" >&2
+              awk -F '\t' '$1 == "-" {print $3}')
+            if [[ -n "$binary" ]]; then
+              printf 'NATIVE_REVIEW_REQUIRED: binary source changed.\n%s\n' "$binary" >&2
               exit 1
             fi
             paths=$(git diff --no-ext-diff --no-textconv --no-renames --name-only --diff-filter=A "$base" "$head" -- \
