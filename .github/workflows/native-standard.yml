@@ -48,30 +48,83 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           set -euo pipefail
-          # Platform services/native-standard/check v3
+          # Platform services/native-standard/check v6
+          # check() is lines 4 to 81 of that file at Platform main ddc39ec472d322cfa71b709df822f6c229c22a30, unchanged.
           check() {
             local base=$1 head=$2 paths lines binary
-            # Review intent in text edits. Binary source changes require explicit review.
-            binary=$(git diff --no-ext-diff --no-textconv --no-renames --numstat --diff-filter=MT "$base" "$head" -- \
-              ':(icase)*.py' ':(icase)*.pyw' ':(icase)*.pyx' ':(icase)*.pyi' ':(icase)*.pyz' |
+            local -a diff=(git -c core.quotePath=false diff --no-color --no-ext-diff --no-textconv --no-renames --src-prefix=a/ --dst-prefix=b/)
+            local -a source=() manifests=()
+            local ext file
+            # Include empty source files and renames even when there are no diff hunks.
+            for ext in .py .pyw .pyx .pyi .pyz .pyc .pyo .pyd .ipynb; do
+              source+=(":(icase)*$ext")
+            done
+            for file in 'requirements*.txt' Pipfile Pipfile.lock pyproject.toml uv.lock poetry.lock setup.cfg setup.py; do
+              manifests+=(":(icase)$file" ":(icase)**/$file")
+            done
+            binary=$("${diff[@]}" --numstat --diff-filter=MT "$base" "$head" -- "${source[@]}" "${manifests[@]}" |
               awk -F '\t' '$1 == "-" {print $3}')
-            if [[ -n "$binary" ]]; then
-              printf 'NATIVE_REVIEW_REQUIRED: binary source changed.\n%s\n' "$binary" >&2
-              exit 1
-            fi
-            paths=$(git diff --no-ext-diff --no-textconv --no-renames --name-only --diff-filter=A "$base" "$head" -- \
-              ':(icase)*.py' ':(icase)*.pyw' ':(icase)*.pyx' ':(icase)*.pyi' ':(icase)*.pyz' \
-              ':(icase)requirements*.txt' ':(icase)**/requirements*.txt' ':(icase)**/Pipfile' \
-              ':(icase)**/pyproject.toml' ':(icase)**/uv.lock' ':(icase)**/poetry.lock')
-            lines=$(git diff --no-ext-diff --no-textconv -U0 "$base" "$head" -- \
-              '*.sh' '*.ps1' '*.yml' '*.yaml' 'Dockerfile*' '**/Dockerfile*' 'Makefile' '**/Makefile' \
-              'requirements*.txt' '**/requirements*.txt' 'pyproject.toml' '**/pyproject.toml' 'Pipfile' '**/Pipfile' |
-              awk '/^\+\+\+ b\// {file=substr($0,7);next}
-                /^\+[^+]/ && (tolower($0) ~ /(^\+|[^a-zA-Z0-9_])(python[0-9.]*|pip[0-9.]*|setup-python)([^a-zA-Z0-9_]|$)/ ||
-                 (file ~ /(^|\/)(requirements[^\/]*\.txt|pyproject\.toml|Pipfile)$/ && $0 !~ /^\+[[:space:]]*(#|$)/)) {seen[file]=1}
-                END {for (f in seen) print f}')
-            if [[ -n "$paths$lines" ]]; then
-              printf 'NATIVE_REVIEW_REQUIRED %s..%s\n%s\n%s\nUse Rust or platform-native code. See Platform AGENT-OPERABLE-RULE.md for exception review.\n' "$base" "$head" "$paths" "$lines" >&2
+            paths=$("${diff[@]}" --name-only --diff-filter=A "$base" "$head" -- "${source[@]}" "${manifests[@]}")
+            # Scan zero-context additions including extensionless scripts, not only named CI files.
+            # Treat declarations present on both sides as maintenance. Report paths, never source.
+            lines=$("${diff[@]}" --diff-filter=AMT -U0 "$base" "$head" -- |
+              LC_ALL=C awk '
+              # An interpreter name in quoted prose is text, not use: inside a quoted string, after a plain
+              # word that is no command prefix, and before the closing quote, punctuation or a plain word.
+              function commands(s,    out, pre, word, post, d, q, w) {
+                out=""
+                while (match(s,/(python|pypy)[0-9.]*/)) {
+                  pre=out substr(s,1,RSTART-1); word=substr(s,RSTART,RLENGTH); post=substr(s,RSTART+RLENGTH)
+                  d=pre; q=pre
+                  if ((gsub(/"/,"",d)%2 || gsub(/\047/,"",q)%2) && match(pre,/(^|[[:space:]"\047(])[a-z]+,?[[:space:]]+$/)) {
+                    w=substr(pre,RSTART,RLENGTH); gsub(/[^a-z]/,"",w)
+                    if (w !~ /^(exec|sudo|doas|env|nohup|nice|time|timeout|command|builtin|xargs|then|do|else|elif|if|while|until|run|install|reinstall|add|upgrade|which|where|type|hash|call|start|cmd|powershell|pwsh|bash|sh|zsh|dash|busybox|watch|strace|setsid|stdbuf|flock|chroot|runuser|su|wsl|uv|poetry|pipenv|conda|mamba|pdm|hatch|rye|pixi|mise|pyenv)$/ &&
+                        (post ~ /^(["\047,!?]|[[:space:]]+[a-z]+([[:space:]"\047,.!?]|$))/ || (word ~ /\.$/ && post ~ /^([[:space:]"\047]|$)/))) word="text"
+                  }
+                  out=pre word; s=post
+                }
+                return out s
+              }
+              /^diff --git / {file=""; hunk=0; next}
+              !hunk && /^\+\+\+ / {
+                file=substr($0,5); sub(/^"?b\//,"",file); sub(/"$/,"",file); sub(/\t$/,"",file)
+                path=tolower(file); name=path; sub(/^.*\//,"",name)
+                src=name ~ /\.(py|pyw|pyx|pyi)$/
+                manifest=name ~ /^(requirements.*\.txt|pyproject\.toml|pipfile(\.lock)?|uv\.lock|poetry\.lock|setup\.cfg)$/
+                js=name ~ /\.([cm]?js|jsx|[cm]?ts|tsx)$/
+                runner=name ~ /(\.(sh|bash|zsh|ps1|psm1|cmd|bat|ya?ml|service|toml|mk)$|^(dockerfile|containerfile|makefile|justfile|procfile|jenkinsfile)|^[^.]+$)/
+                next
+              }
+              /^@@ / {hunk=1; next}
+              !hunk || !file || !/^[+-]/ {next}
+              {
+                plus=substr($0,1,1)=="+"
+                line=substr($0,2); sub(/^[[:space:]]+/,"",line)
+                low=tolower(line)
+                if (src && match(line,/^(async[[:space:]]+)?(def|class|type)[[:space:]]+[[:alnum:]_$]+/)) {
+                  key=file SUBSEP substr(line,1,RLENGTH)
+                  balance[key]+=plus ? 1 : -1
+                  decl[key]=file
+                }
+                if (!plus || !line) next
+                if (low ~ /^#!/ && low ~ /(^|[[:space:]\/])(python[0-9.]*|pypy[0-9.]*)([[:space:]]|$)/) seen[file]=1
+                if (low ~ /^#!.*[[:space:]\/](node(js)?|ts-node|tsx)([[:space:]]|$)/) js=1
+                if (low ~ /^(#|\/\/)/) next
+                if (manifest || (src && low ~ /^(from [^ ]+ import |import[ (]|@.*\.(get|post|route)\()/)) seen[file]=1
+                # Look for server entry points, not general Node imports, client HTTP or build tools.
+                if (js && (line ~ /(^|[^[:alnum:]_$])(create(Server|SecureServer)|new[[:space:]]+([[:alnum:]_$]+\.)?(Server|WebSocketServer))[[:space:]]*\(/ ||
+                           low ~ /(^|[^[:alnum:]_$])(app|api|express|fastify|[[:alnum:]_$]*server|http|https|srv|router|\))[[:space:]]*\.listen[[:space:]]*\(/ ||
+                           low ~ /\.listen[[:space:]]*\([[:space:]]*([0-9]|port|process\.env\.port|[{][[:space:]]*port)/)) seen[file]=1
+                if ((runner || name=="package.json") && low ~ /(^|[[:space:]"\047])(node(js)?|tsx|ts-node)[[:space:]]+([^[:space:]"\047]*\/)?(server|serve)(\.[cm]?[jt]s)?([[:space:]"\047]|$)|(^|[[:space:]"\047])next[[:space:]]+start([[:space:]"\047]|$)/) seen[file]=1
+                if (low ~ /<py-(script|config)([[:space:]>]|$)/) seen[file]=1
+                if (runner && low !~ /^printf[[:space:]]/ && commands(low) ~ /(^|[[:space:];=:\/]|(^|[[:space:]:=])["\047]|\|[[:space:]]+|\$\(|\[")(python[0-9.]*|pypy[0-9.]*|pip(x|[0-9.]*)|setup-python|uv (run|pip|sync|add))([[:space:]"\047@;:]|$|\.exe|\.cmd|:[0-9])/) seen[file]=1
+                if (name !~ /\.(md|rst|txt)$/ && (low ~ /(^|[[:space:]"])(pyo3|rustpython|python3?-sys)([^a-z0-9_]|$)/ || low ~ /command::new\("[^"]*(python[0-9.]*)(\.exe)?"/)) seen[file]=1
+              }
+              END {for (k in balance) if (balance[k]>0) seen[decl[k]]=1; for (f in seen) print f}' | LC_ALL=C sort -u)
+            if [[ -n "$paths$lines$binary" ]]; then
+              printf 'NATIVE_REVIEW_REQUIRED %s..%s\n' "$base" "$head" >&2
+              printf '%s\n' "$paths" "$lines" "$binary" | LC_ALL=C sort -u | sed '/^$/d' >&2
+              printf 'Review new Python or Node.js server use. See Platform AGENT-OPERABLE-RULE.md for exception review.\n' >&2
               exit 1
             fi
           }
